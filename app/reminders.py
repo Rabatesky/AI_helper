@@ -13,7 +13,7 @@
 import asyncio
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
@@ -25,10 +25,10 @@ from app.recurrence import Recurrence
 logger = logging.getLogger(__name__)
 
 # Статусы напоминания.
-PENDING = "pending"      # ждёт срабатывания
-SENT = "sent"            # отправлено
+PENDING = "pending"  # ждёт срабатывания
+SENT = "sent"  # отправлено
 CANCELLED = "cancelled"  # отменено пользователем
-EXPIRED = "expired"      # просрочено настолько, что отправлять уже бессмысленно
+EXPIRED = "expired"  # просрочено настолько, что отправлять уже бессмысленно
 
 
 @dataclass(frozen=True)
@@ -137,9 +137,7 @@ class ReminderStore:
         if row is None:
             return None
 
-        self._conn.execute(
-            "UPDATE reminders SET status = ? WHERE id = ?", (CANCELLED, reminder_id)
-        )
+        self._conn.execute("UPDATE reminders SET status = ? WHERE id = ?", (CANCELLED, reminder_id))
         self._conn.commit()
         return _row_to_reminder(row)
 
@@ -151,23 +149,28 @@ class ReminderStore:
         ).fetchall()
         return [_row_to_reminder(row) for row in rows]
 
-    def set_status(self, reminder_id: int, status: str) -> None:
-        self._conn.execute(
-            "UPDATE reminders SET status = ? WHERE id = ?", (status, reminder_id)
-        )
-        self._conn.commit()
+    def active(self, reminder_id, user_id):
+        row = self._conn.execute(
+            "SELECT * FROM reminders WHERE id=? AND user_id=? AND status=?",
+            (reminder_id, user_id, PENDING),
+        ).fetchone()
+        return _row_to_reminder(row) if row else None
 
-    def reschedule(self, reminder_id: int, next_fire_at: datetime) -> None:
-        """Сдвигает повторяющееся напоминание на следующее срабатывание.
-
-        Запись остаётся в статусе pending: серия не заканчивается, просто
-        наступает следующий круг.
-        """
-        self._conn.execute(
-            "UPDATE reminders SET fire_at = ? WHERE id = ?",
-            (next_fire_at.astimezone(timezone.utc).isoformat(), reminder_id),
-        )
-        self._conn.commit()
+    def update(self, reminder: Reminder) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE reminders SET text=?, fire_at=?, repeat_rule=?, status=? "
+                "WHERE id=? AND user_id=? AND status=?",
+                (
+                    reminder.text,
+                    reminder.fire_at.astimezone(timezone.utc).isoformat(),
+                    reminder.repeat.to_json() if reminder.repeat else None,
+                    reminder.status,
+                    reminder.id,
+                    reminder.user_id,
+                    PENDING,
+                ),
+            )
 
 
 class ReminderScheduler:
@@ -217,15 +220,21 @@ class ReminderScheduler:
         now = datetime.now(timezone.utc)
 
         for reminder in self._store.due(now):
+            # За время отправки предыдущего сообщения серию могли изменить.
+            if self._store.active(reminder.id, reminder.user_id) != reminder:
+                continue
+            delivered = False
             delay = now - reminder.fire_at
-            too_late = delay > self._grace
+            too_late = delay > self._grace or bool(
+                reminder.repeat
+                and reminder.repeat.until
+                and now.astimezone(TIMEZONE).date() > reminder.repeat.until
+            )
 
             if too_late:
                 # Бот пролежал слишком долго: напоминание «позвонить маме»
                 # недельной давности уже не полезно, а только сбивает с толку.
-                logger.info(
-                    "Напоминание %s просрочено на %s — не отправляем", reminder.id, delay
-                )
+                logger.info("Напоминание %s просрочено на %s — не отправляем", reminder.id, delay)
             else:
                 text = f"🔔 {reminder.text}"
                 if delay > timedelta(minutes=1):
@@ -234,6 +243,7 @@ class ReminderScheduler:
 
                 try:
                     await self._bot.send_message(reminder.chat_id, text)
+                    delivered = True
                     logger.info(
                         "Отправлено напоминание %s пользователю %s",
                         reminder.id,
@@ -244,17 +254,18 @@ class ReminderScheduler:
                     # записи остаться в очереди, иначе будем биться об неё каждый круг.
                     logger.exception("Не удалось отправить напоминание %s", reminder.id)
 
-            self._finish(reminder, now)
+            self._finish(reminder, now, delivered)
 
-    def _finish(self, reminder: Reminder, now: datetime) -> None:
-        """Закрывает разовое напоминание или переводит серию на следующий круг."""
-        if not reminder.is_recurring:
-            self._store.set_status(reminder.id, SENT if now - reminder.fire_at <= self._grace else EXPIRED)
+    def _finish(self, reminder: Reminder, now: datetime, delivered: bool) -> None:
+        # Пока ожидали Telegram, пользователь мог отменить или изменить запись.
+        if self._store.active(reminder.id, reminder.user_id) != reminder:
             return
-
-        # Считаем следующее срабатывание от «сейчас», а не от прошлого времени:
-        # если бот лежал неделю, пользователь получит одно напоминание, а не
-        # семь подряд за каждый пропущенный день.
-        next_at = reminder.repeat.next_after(now)
-        self._store.reschedule(reminder.id, next_at)
-        logger.info("Напоминание %s повторится %s", reminder.id, next_at.isoformat())
+        rule = reminder.repeat
+        if rule and delivered and rule.remaining is not None:
+            rule = replace(rule, remaining=rule.remaining - 1)
+        if rule and rule.remaining != 0:
+            next_at = rule.next_after(now, previous=reminder.fire_at)
+            if next_at:
+                self._store.update(replace(reminder, repeat=rule, fire_at=next_at))
+                return
+        self._store.update(replace(reminder, repeat=rule, status=SENT if delivered else EXPIRED))
