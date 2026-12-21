@@ -1,286 +1,277 @@
-"""Правила повторения напоминаний и вычисление следующего срабатывания.
-
-Поддерживаем четыре вида правил: каждый день, по определённым дням недели,
-раз в месяц и через равные промежутки времени. Набор возможных значений
-остаётся настолько узким, что модель почти не может ошибиться, а мы можем
-всё проверить.
-
-Интервальный вид появился не сразу, и его отсутствие вылезло характерным
-образом: на просьбу «напоминай каждые полчаса» модель, не найдя подходящего
-инструмента, принялась ставить разовые напоминания одно за другим, пока не
-упёрлась в предохранитель. Это общее свойство работы с инструментами — модель
-не говорит «не умею», а выкручивается тем, что есть, поэтому пробел в
-возможностях проявляется как странное поведение.
-
-Полноценные календарные правила (RRULE) или cron-строки дали бы больше свободы
-ценой чужой библиотеки и целого класса краевых случаев вроде «пятая пятница
-месяца». Когда понадобится — заменится здесь, не трогая остальной код.
-
-Все вычисления идут в часовом поясе пользователя и только в конце переводятся
-в UTC. Обратный порядок дал бы сдвиг времени при смене летнего времени.
-"""
+"""Календарные серии привязаны к местной дате, короткие интервалы к UTC."""
 
 import calendar
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
 from app.config import TIMEZONE
+from app.prompts import MONTHS
 
-DAILY = "daily"
-WEEKLY = "weekly"
-MONTHLY = "monthly"
-INTERVAL = "interval"
-
-# Границы интервального повторения. Нижняя защищает от превращения бота в
-# спамера, верхняя не нужна технически, но всё, что реже суток, естественнее
-# выражается ежедневным или ежемесячным правилом.
-MIN_INTERVAL_MINUTES = 5
-MAX_INTERVAL_MINUTES = 24 * 60
-
-# Дни недели по индексам datetime.weekday(): 0 — понедельник.
-WEEKDAYS_PLURAL = (
-    "понедельникам", "вторникам", "средам", "четвергам",
-    "пятницам", "субботам", "воскресеньям",
+DAILY, WEEKLY, MONTHLY, YEARLY, INTERVAL = "daily", "weekly", "monthly", "yearly", "interval"
+WEEKDAYS = (
+    "понедельникам",
+    "вторникам",
+    "средам",
+    "четвергам",
+    "пятницам",
+    "субботам",
+    "воскресеньям",
 )
-
-WORKDAYS = frozenset({0, 1, 2, 3, 4})
-WEEKEND = frozenset({5, 6})
 
 
 class RecurrenceError(ValueError):
-    """Правило повторения задано некорректно."""
+    """Некорректное расписание."""
 
 
-def _plural(number: int, one: str, few: str, many: str) -> str:
-    """Русская форма слова при числе: 1 час, 2 часа, 5 часов."""
-    if 11 <= number % 100 <= 14:
-        return many
-    last = number % 10
-    if last == 1:
-        return one
-    if 2 <= last <= 4:
-        return few
-    return many
+def number(value, name, maximum=None):
+    if type(value) is not int or value < 1 or (maximum and value > maximum):
+        limit = f" до {maximum}" if maximum else ""
+        raise RecurrenceError(f"{name} должно быть целым числом от 1{limit}")
+    return value
+
+
+def parse_date(value):
+    try:
+        result = date.fromisoformat(value)
+        if result.isoformat() == value:
+            return result
+    except (ValueError, TypeError):
+        pass
+    raise RecurrenceError("нужна существующая дата в формате ГГГГ-ММ-ДД")
+
+
+def parse_time(value):
+    try:
+        result = time.fromisoformat(value)
+        if result.strftime("%H:%M") == value:
+            return result
+    except (ValueError, TypeError):
+        pass
+    raise RecurrenceError("уточни у пользователя время в формате ЧЧ:ММ")
+
+
+def shift_month(day, delta, preferred=None):
+    year, m = divmod(day.year * 12 + day.month - 1 + delta, 12)
+    if not 1 <= year <= 9999:
+        raise RecurrenceError("дата вне календарного диапазона")
+    return date(year, m + 1, min(preferred or day.day, calendar.monthrange(year, m + 1)[1]))
+
+
+def series_end(base, until=None, duration_months=None, duration_days=None):
+    end = parse_date(until) if until is not None else None
+    if duration_months is not None or duration_days is not None:
+        if end or (duration_months is not None and duration_days is not None):
+            raise RecurrenceError("задай один срок серии")
+        if duration_months is not None:
+            end = shift_month(base, number(duration_months, "Число месяцев")) - timedelta(days=1)
+        else:
+            end = base + timedelta(days=number(duration_days, "Число дней") - 1)
+    return end
+
+
+def period(n, forms):
+    index = 2 if 11 <= n % 100 <= 14 else 0 if n % 10 == 1 else 1 if 2 <= n % 10 <= 4 else 2
+    return f"раз в {n} {forms[index]}"
 
 
 @dataclass(frozen=True)
 class Recurrence:
-    """Правило повторения: что именно и в котором часу."""
-
-    kind: str                     # daily | weekly | monthly | interval
+    kind: str
     hour: int = 0
     minute: int = 0
-    weekdays: frozenset[int] = frozenset()  # для weekly, 0 — понедельник
-    day_of_month: int = 1                   # для monthly
-    every_minutes: int = 0                  # для interval
-
-    # --- Создание и проверка -------------------------------------------------
+    weekdays: frozenset[int] = frozenset()
+    day_of_month: int = 1
+    every_minutes: int = 0
+    every: int = 1
+    anchor: date | None = None
+    until: date | None = None
+    remaining: int | None = None
 
     @classmethod
     def build(
         cls,
-        kind: str,
-        at: str = "",
-        weekdays: list | None = None,
-        day_of_month: int | None = None,
-        every_minutes: int | None = None,
-    ) -> "Recurrence":
-        """Собирает правило из аргументов модели, проверяя каждое значение."""
-        kind = (kind or "").strip().lower()
-        if kind not in (DAILY, WEEKLY, MONTHLY, INTERVAL):
-            raise RecurrenceError(
-                f"неизвестный вид повторения {kind!r}, "
-                f"ожидается {DAILY}, {WEEKLY}, {MONTHLY} или {INTERVAL}"
-            )
-
+        kind,
+        at=None,
+        weekdays=None,
+        day_of_month=None,
+        every_minutes=None,
+        *,
+        every=1,
+        start_date=None,
+        month=None,
+        until=None,
+        count=None,
+        duration_months=None,
+        duration_days=None,
+        now=None,
+    ):
+        today = (now or datetime.now(timezone.utc)).astimezone(TIMEZONE).date()
+        start = parse_date(start_date) if start_date is not None else None
+        end = series_end(start or today, until, duration_months, duration_days)
+        if count is not None:
+            number(count, "Количество повторов")
+        number(every, "Значение every")
         if kind == INTERVAL:
-            # У интервального правила нет времени суток: оно отсчитывается
-            # от момента создания, а дальше — от каждого срабатывания.
-            return cls(kind=kind, every_minutes=cls._parse_interval(every_minutes))
+            if (
+                every != 1
+                or any(x is not None for x in (start, weekdays, month, day_of_month))
+                or at
+            ):
+                raise RecurrenceError(
+                    "для интервалов укажи только every_minutes и ограничения серии"
+                )
+            if number(every_minutes, "Число минут", 1440) < 5:
+                raise RecurrenceError("минимальный интервал 5 минут")
+            return cls(kind, every_minutes=every_minutes, until=end, remaining=count)
 
-        hour, minute = cls._parse_time(at)
-
-        if kind == WEEKLY:
-            parsed_days = cls._parse_weekdays(weekdays)
-            return cls(kind=kind, hour=hour, minute=minute, weekdays=parsed_days)
-
-        if kind == MONTHLY:
-            if day_of_month is None:
-                raise RecurrenceError("для ежемесячного повторения нужно число месяца")
-            try:
-                day = int(day_of_month)
-            except (TypeError, ValueError):
-                raise RecurrenceError(f"число месяца должно быть числом, а получено {day_of_month!r}")
-            if not 1 <= day <= 31:
-                raise RecurrenceError(f"число месяца должно быть от 1 до 31, а получено {day}")
-            return cls(kind=kind, hour=hour, minute=minute, day_of_month=day)
-
-        return cls(kind=kind, hour=hour, minute=minute)
-
-    @staticmethod
-    def _parse_time(at: str) -> tuple[int, int]:
-        """Разбирает время вида «09:00»."""
-        raw = (at or "").strip()
-        try:
-            parsed = time.fromisoformat(raw)
-        except ValueError:
-            raise RecurrenceError(f"время {raw!r} не распознано, нужен формат ЧЧ:ММ")
-        return parsed.hour, parsed.minute
-
-    @staticmethod
-    def _parse_interval(every_minutes: int | None) -> int:
-        """Проверяет длину интервала в минутах."""
-        if every_minutes is None:
-            raise RecurrenceError("для интервального повторения нужно указать every_minutes")
-        try:
-            minutes = int(every_minutes)
-        except (TypeError, ValueError):
-            raise RecurrenceError(f"интервал должен быть числом минут, а получено {every_minutes!r}")
-
-        if not MIN_INTERVAL_MINUTES <= minutes <= MAX_INTERVAL_MINUTES:
-            raise RecurrenceError(
-                f"интервал должен быть от {MIN_INTERVAL_MINUTES} минут до "
-                f"{MAX_INTERVAL_MINUTES // 60} часов, а получено {minutes} минут"
-            )
-        return minutes
-
-    @staticmethod
-    def _parse_weekdays(weekdays: list | None) -> frozenset[int]:
-        """Приводит список дней недели к номерам 0..6."""
-        if not weekdays:
-            raise RecurrenceError("для еженедельного повторения нужен список дней недели")
-
-        result: set[int] = set()
-        for item in weekdays:
-            try:
-                number = int(item)
-            except (TypeError, ValueError):
-                raise RecurrenceError(f"день недели должен быть числом 1..7, а получено {item!r}")
-            if not 1 <= number <= 7:
-                raise RecurrenceError(f"день недели должен быть от 1 до 7, а получено {number}")
-            # Модели удобнее «1 — понедельник», внутри считаем от нуля.
-            result.add(number - 1)
-        return frozenset(result)
-
-    # --- Вычисление следующего срабатывания ----------------------------------
-
-    def next_after(self, moment: datetime) -> datetime:
-        """Ближайшее срабатывание строго позже указанного момента, в UTC."""
-        if self.kind == INTERVAL:
-            # Отсчитываем от переданного момента. Часовой пояс тут ни при чём:
-            # «каждые полчаса» одинаковы в любой точке мира.
-            return (moment + timedelta(minutes=self.every_minutes)).astimezone(timezone.utc)
-
-        local = moment.astimezone(TIMEZONE)
-
-        if self.kind == DAILY:
-            candidate = self._at_time(local.date())
-            if candidate <= local:
-                candidate = self._at_time(local.date() + timedelta(days=1))
-            return candidate.astimezone(timezone.utc)
-
-        if self.kind == WEEKLY:
-            # Проверяем сегодня и следующие семь дней — этого всегда достаточно.
-            for offset in range(8):
-                day = local.date() + timedelta(days=offset)
-                if day.weekday() not in self.weekdays:
-                    continue
-                candidate = self._at_time(day)
-                if candidate > local:
-                    return candidate.astimezone(timezone.utc)
-            raise RecurrenceError("не удалось вычислить следующий день недели")
-
-        # MONTHLY: перебираем текущий месяц и следующие.
-        year, month = local.year, local.month
-        for _ in range(13):
-            candidate = self._at_time(self._clamp_day(year, month))
-            if candidate > local:
-                return candidate.astimezone(timezone.utc)
-            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
-        raise RecurrenceError("не удалось вычислить следующий месяц")
-
-    def _at_time(self, day: date) -> datetime:
-        """Дата + время правила в часовом поясе пользователя."""
-        return datetime.combine(day, time(self.hour, self.minute), tzinfo=TIMEZONE)
-
-    def _clamp_day(self, year: int, month: int) -> date:
-        """Подгоняет число месяца под его длину.
-
-        «31 числа каждого месяца» в феврале означает последний день февраля,
-        а не пропуск месяца: пользователь скорее имел в виду «в конце месяца».
-        """
-        last_day = calendar.monthrange(year, month)[1]
-        return date(year, month, min(self.day_of_month, last_day))
-
-    # --- Представление -------------------------------------------------------
-
-    def describe(self) -> str:
-        """Человекочитаемое описание правила."""
-        if self.kind == INTERVAL:
-            return self._describe_interval()
-
-        at = f"{self.hour:02d}:{self.minute:02d}"
-
-        if self.kind == DAILY:
-            return f"каждый день в {at}"
-
-        if self.kind == MONTHLY:
-            return f"{self.day_of_month} числа каждого месяца в {at}"
-
-        if self.weekdays == WORKDAYS:
-            return f"по будням в {at}"
-        if self.weekdays == WEEKEND:
-            return f"по выходным в {at}"
-
-        names = [WEEKDAYS_PLURAL[d] for d in sorted(self.weekdays)]
-        if len(names) > 1:
-            listed = ", ".join(names[:-1]) + " и " + names[-1]
+        if kind not in (DAILY, WEEKLY, MONTHLY, YEARLY) or every_minutes is not None:
+            raise RecurrenceError("проверь тип календарного повтора")
+        clock = parse_time(at)
+        if weekdays is not None and kind != WEEKLY:
+            raise RecurrenceError("дни недели задаются только для weekly")
+        if month is not None and kind != YEARLY:
+            raise RecurrenceError("месяц задаётся только для yearly")
+        if day_of_month is not None and kind not in (MONTHLY, YEARLY):
+            raise RecurrenceError("число месяца задаётся только для monthly или yearly")
+        anchor = start or today
+        days = frozenset()
+        day = 1
+        if kind == DAILY:
+            if not start and every > 1:
+                anchor += timedelta(days=every)
+        elif kind == WEEKLY:
+            if weekdays is None and (start or every > 1):
+                weekdays = [anchor.isoweekday()]
+            if not isinstance(weekdays, list) or not weekdays:
+                raise RecurrenceError("укажи дни недели от 1 до 7")
+            days = frozenset(number(d, "Значение дня недели", 7) - 1 for d in weekdays)
+            if not start and every > 1:
+                anchor += timedelta(weeks=every, days=min((d - anchor.weekday()) % 7 for d in days))
         else:
-            listed = names[0]
-        return f"по {listed} в {at}"
-
-    def _describe_interval(self) -> str:
-        """«каждые 30 минут», «каждый час», «каждые 2 часа»."""
-        minutes = self.every_minutes
-
-        if minutes % 60 == 0:
-            hours = minutes // 60
-            if hours == 1:
-                return "каждый час"
-            return f"каждые {hours} {_plural(hours, 'час', 'часа', 'часов')}"
-
-        if minutes == 1:
-            return "каждую минуту"
-        return f"каждые {minutes} {_plural(minutes, 'минуту', 'минуты', 'минут')}"
-
-    # --- Хранение ------------------------------------------------------------
-
-    def to_json(self) -> str:
-        return json.dumps(
-            {
-                "kind": self.kind,
-                "hour": self.hour,
-                "minute": self.minute,
-                "weekdays": sorted(self.weekdays),
-                "day_of_month": self.day_of_month,
-                "every_minutes": self.every_minutes,
-            },
-            ensure_ascii=False,
+            if month is not None:
+                number(month, "Значение месяца", 12)
+                if start and start.month != month:
+                    raise RecurrenceError("месяц не совпадает с началом серии")
+                if day_of_month is None and not start:
+                    raise RecurrenceError("уточни число месяца")
+            day = number(
+                day_of_month if day_of_month is not None else anchor.day, "Число месяца", 31
+            )
+            if kind == YEARLY and day > calendar.monthrange(2000, month or anchor.month)[1]:
+                raise RecurrenceError("такой даты не бывает")
+            if not start:
+                if kind == YEARLY and month is not None:
+                    anchor = shift_month(date(today.year, month, 1), 12 * every if every > 1 else 0)
+                elif every > 1 or day_of_month is None:
+                    anchor = shift_month(today, every * (12 if kind == YEARLY else 1), 1)
+        return cls(
+            kind,
+            clock.hour,
+            clock.minute,
+            days,
+            day,
+            every=every,
+            anchor=anchor,
+            until=end,
+            remaining=count,
         )
 
+    def next_after(self, moment: datetime, previous=None) -> datetime | None:
+        """Первый будущий срок. Пропущенные периоды перескакиваем арифметически."""
+        now = moment.astimezone(timezone.utc)
+        try:
+            if self.kind == INTERVAL:
+                step = timedelta(minutes=self.every_minutes)
+                base = previous or now
+                result = base + ((now - base) // step + 1) * step
+            else:
+                result = self._calendar_next(now)
+        except (OverflowError, RecurrenceError):
+            return None
+        if self.until and result.astimezone(TIMEZONE).date() > self.until:
+            return None
+        return result
+
+    def _calendar_next(self, now):
+        today = now.astimezone(TIMEZONE).date()
+        # У старых правил нет anchor, а шаг всегда равен единице.
+        first = self.anchor or (today.replace(day=1) if self.kind == MONTHLY else today)
+        target = max(first, today)
+        clock = time(self.hour, self.minute)
+
+        def at(day):
+            return datetime.combine(day, clock, TIMEZONE).astimezone(timezone.utc)
+
+        if self.kind == DAILY:
+            day = target + timedelta(days=(first - target).days % self.every)
+            return at(day) if at(day) > now else at(day + timedelta(days=self.every))
+        if self.kind == WEEKLY:
+            monday = first - timedelta(days=first.weekday())
+            weeks = (target - monday).days // 7
+            week = monday + timedelta(weeks=weeks - weeks % self.every)
+            for _ in range(2):
+                for weekday in sorted(self.weekdays):
+                    day = week + timedelta(days=weekday)
+                    if day >= target and at(day) > now:
+                        return at(day)
+                week += timedelta(weeks=self.every)
+            raise RecurrenceError("нет подходящих дней недели")
+
+        stride = self.every * (12 if self.kind == YEARLY else 1)
+        months = (target.year - first.year) * 12 + target.month - first.month
+        offset = months - months % stride
+        day = shift_month(first, offset, self.day_of_month)
+        if day < first or at(day) <= now:
+            day = shift_month(first, offset + stride, self.day_of_month)
+        return at(day)
+
+    def describe(self):
+        n = self.every
+        if self.kind == INTERVAL:
+            m = self.every_minutes
+            label = (
+                period(m // 60, ("час", "часа", "часов"))
+                if m % 60 == 0
+                else period(m, ("минуту", "минуты", "минут"))
+            )
+        elif self.kind == DAILY:
+            label = "каждый день" if n == 1 else period(n, ("день", "дня", "дней"))
+        elif self.kind == WEEKLY:
+            names = ", ".join(WEEKDAYS[d] for d in sorted(self.weekdays))
+            label = (
+                ("по " + names)
+                if n == 1
+                else period(n, ("неделю", "недели", "недель")) + " по " + names
+            )
+        elif self.kind == MONTHLY:
+            label = (
+                "ежемесячно" if n == 1 else period(n, ("месяц", "месяца", "месяцев"))
+            ) + f" {self.day_of_month}-го числа"
+        else:
+            label = (
+                "ежегодно" if n == 1 else period(n, ("год", "года", "лет"))
+            ) + f" {self.day_of_month} {MONTHS[self.anchor.month - 1]}"
+        if self.kind != INTERVAL:
+            label += f" в {self.hour:02d}:{self.minute:02d}"
+        if self.until:
+            label += f", по {self.until:%d.%m.%Y} включительно"
+        if self.remaining is not None:
+            label += f", осталось отправить {self.remaining}"
+        return label
+
+    def to_json(self):
+        data = asdict(self)
+        data["weekdays"] = sorted(self.weekdays)
+        return json.dumps(data, default=date.isoformat)
+
     @classmethod
-    def from_json(cls, raw: str | None) -> "Recurrence | None":
+    def from_json(cls, raw):
         if not raw:
             return None
         data = json.loads(raw)
-        return cls(
-            kind=data["kind"],
-            # Значения по умолчанию нужны для записей, созданных до появления
-            # соответствующих полей: старые правила в базе их не содержат.
-            hour=data.get("hour", 0),
-            minute=data.get("minute", 0),
-            weekdays=frozenset(data.get("weekdays", [])),
-            day_of_month=data.get("day_of_month", 1),
-            every_minutes=data.get("every_minutes", 0),
-        )
+        data["weekdays"] = frozenset(data.get("weekdays", []))
+        for key in ("anchor", "until"):
+            if data.get(key):
+                data[key] = parse_date(data[key])
+        return cls(**data)

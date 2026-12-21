@@ -128,7 +128,8 @@ async def handle_start(message: Message) -> None:
         "«не забыть бы в пятницу забрать посылку».\n"
         "Повторяющиеся: «каждый день в 8 выпить таблетки», «по будням в 7:30 про "
         "зарядку», «каждые полчаса размять глаза», «первого числа оплатить интернет».\n"
-        "Отдельной команды не нужно — просто скажи словами. Список покажу, любое отменю.\n"
+        "«Через день в 9 поливать цветы», «каждые 2 месяца в 10 менять фильтр».\n"
+        "Изменения тоже словами, например «перенеси напоминание №5 на 19:00».\n"
         "\n"
         "КОМАНДЫ\n"
         "/new — начать разговор с чистого листа\n"
@@ -192,7 +193,7 @@ async def handle_reminders(message: Message, reminders: ReminderStore) -> None:
         return
 
     lines = [f"#{r.id}: {r.text}\n     {r.schedule_description()}" for r in pending]
-    await message.answer("Активные напоминания:\n\n" + "\n".join(lines))
+    await send_long(message, "Активные напоминания:\n\n" + "\n".join(lines))
 
 
 async def reply_with_llm(
